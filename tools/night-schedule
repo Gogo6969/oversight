@@ -1,0 +1,271 @@
+#!/usr/bin/python3
+"""night-schedule - a shared calendar of unattended jobs (night tests, model trials, big downloads, long agent runs).
+
+Why: Claude sessions arm jobs independently. Without a shared calendar one session's 03:00 machine restart can kill
+another session's waiting script. This calendar shows the conflict when a job is PLANNED, not when it breaks.
+The Oversight app shows it in one window, next to cron, launchd and Claude scheduled tasks.
+
+Rule (put it in ~/.claude/CLAUDE.md, see docs/claude-setup.md): before arming any unattended job, run `check`; then
+`add` it; `done` or `remove` after.
+
+  night-schedule check --start "2026-12-01 03:00" --end "2026-12-01 03:50" --uses studio,llm [--restarts studio]
+        exit 0 = free; exit 1 = conflicts are printed (same machine/resource in an overlapping time, or a restart of
+        a machine any overlapping job uses)
+  night-schedule add --session NAME --what "one line" --start ... --end ... --uses studio,llm [--restarts studio]
+        [--repeat daily|weekdays|weekly|monthly] [--where "path of the script or armed file"] [--retry-of ID] [--force]
+        prints the new id; refuses on a conflict. --retry-of ID: this job repeats job ID (it failed, was cancelled or moved).
+  night-schedule update ID [--start ...] [--end ...] [--what ...] [--uses ...] [--restarts ...] [--repeat ...|none]
+        [--where ...] [--force]        change a planned job (new time, new recurrence, new text); checks conflicts again
+  night-schedule list [--all]          upcoming and running jobs (--all: also finished and removed ones)
+  night-schedule show ID               every field of one job
+  night-schedule done ID --outcome ok|partial|failed [--note "how it went"]      (without --outcome: ok)
+  night-schedule remove ID [--moved] [--note "why"]      cancelled; --moved: it runs at another time (a new entry)
+
+The Oversight app shows this calendar: what runs when, overlaps, what failed, what was cancelled and what gets
+repeated. So: give `done` the true --outcome, and when a job runs again because it failed or was cancelled, add the
+new one with --retry-of ID. A click on a job in Oversight opens the Claude session that added it.
+
+--uses: comma list of what the job occupies: machines (studio, nas, mini) and resources (llm, network, a browser
+  profile). Two jobs conflict when they share a name - except names marked "shared", which many jobs may use at
+  once - or when one --restarts a machine that the other uses in any way.
+  ~/.claude/oversight/machines.json (the same file Oversight reads) says which names are shared and which names
+  mean other machines, for example {"runs_on": {"llm": ["studio"]}, "shared": ["llm"]}: a job that uses llm also
+  uses the studio, so restarting the studio conflicts with it, while many jobs may use llm at once.
+--repeat: the job repeats at these clock times; the date of --start is its first day (weekly: every week on that
+  weekday, monthly: on that day of the month, weekdays: Monday to Friday). --daily means --repeat daily.
+`add` records the Claude session it runs in (CLAUDE_CODE_HOST_SESSION_ID) and the folder, so Oversight can open it.
+Times are local time, "YYYY-MM-DD HH:MM". Data: ~/.claude/night-schedule/schedule.db (SQLite; NIGHT_SCHEDULE_DB moves it).
+"""
+import argparse, datetime as dt, json, os, sqlite3, sys
+
+REPEATS = ("daily", "weekdays", "weekly", "monthly")
+
+HOME = os.path.expanduser(os.environ.get("OVERSIGHT_HOME") or "~")
+DB = os.environ.get("NIGHT_SCHEDULE_DB") or HOME + "/.claude/night-schedule/schedule.db"
+FMT = "%Y-%m-%d %H:%M"
+
+
+def machine_config():
+    """shared names and runs_on from machines.json (the file Oversight reads); none when it is missing."""
+    path = os.path.expanduser(os.environ.get("OVERSIGHT_MACHINES") or HOME + "/.claude/oversight/machines.json")
+    try:
+        cfg = json.load(open(path))
+    except FileNotFoundError:
+        return set(), {}
+    except (OSError, ValueError) as e:
+        sys.exit(f"{path} cannot be read ({e}): fix it, or move it away to check without machine names")
+    low = lambda xs: tuple(str(x).strip().lower() for x in xs or () if str(x).strip())
+    return set(low(cfg.get("shared"))), {str(k).lower(): low(v) for k, v in (cfg.get("runs_on") or {}).items()}
+
+
+SHARED, ON = machine_config()   # SHARED: many jobs may use these at once; ON: using this name also means using these machines
+
+
+def db():
+    os.makedirs(os.path.dirname(DB), exist_ok=True)
+    c = sqlite3.connect(DB, timeout=20)
+    c.row_factory = sqlite3.Row
+    c.execute("""create table if not exists jobs (id integer primary key autoincrement, session text not null,
+        what text not null, start text not null, end text not null, uses text not null, restarts text not null default '',
+        daily integer not null default 0, place text not null default '', status text not null default 'planned',
+        note text not null default '', added text not null, closed text not null default '')""")
+    have = {r[1] for r in c.execute("pragma table_info(jobs)")}
+    for col, ddl in (("repeat", "text not null default ''"), ("session_id", "text not null default ''"),
+                     ("cwd", "text not null default ''"), ("outcome", "text not null default ''"), ("retry_of", "integer")):
+        if col not in have:
+            c.execute(f"alter table jobs add column {col} {ddl}")
+    if "repeat" not in have:
+        c.execute("update jobs set repeat = 'daily' where daily = 1")
+        c.commit()
+    return c
+
+
+def rep_of(row):
+    return row["repeat"] or ("daily" if row["daily"] else "")
+
+
+def t(s):
+    try:
+        return dt.datetime.strptime(s, FMT)
+    except ValueError:
+        sys.exit(f'time must look like "2026-12-01 03:00", got "{s}"')
+
+
+def names(s):
+    return {x.strip().lower() for x in (s or "").split(",") if x.strip()}
+
+
+def machines(uses):
+    return set(uses) | {m for u in uses for m in ON.get(u, ())}
+
+
+def windows(row, a, b):
+    """The job's time windows that can overlap [a, b]: one, or one per repeat."""
+    s, e = t(row["start"]), t(row["end"])
+    rep = rep_of(row)
+    if not rep:
+        return [(s, e)]
+    out, day = [], max(s.date(), a.date() - dt.timedelta(days=1 + (e - s).days))
+    while day <= b.date():
+        if (rep == "daily" or (rep == "weekdays" and day.weekday() < 5) or (rep == "weekly" and day.weekday() == s.weekday())
+                or (rep == "monthly" and day.day == s.day)):
+            s2 = dt.datetime.combine(day, s.time())
+            out.append((s2, s2 + (e - s)))
+        day += dt.timedelta(days=1)
+    return out
+
+
+def all_conflicts(c, s, e, uses, restarts, rep, skip=None):
+    """Conflicts of a job; a repeating job is checked on each of its days in the next 5 weeks."""
+    mine = windows({"start": s.strftime(FMT), "end": e.strftime(FMT), "repeat": rep, "daily": 0}, s, s + dt.timedelta(days=35)) \
+        if rep else [(s, e)]
+    found, seen = [], set()
+    for a, b in mine:
+        for hit in conflicts(c, a, b, uses, restarts, skip):
+            if hit[0]["id"] not in seen:
+                seen.add(hit[0]["id"])
+                found.append(hit)
+    return found
+
+
+def conflicts(c, a, b, uses, restarts, skip=None):
+    found = []
+    for r in c.execute("select * from jobs where status = 'planned'"):
+        if r["id"] == skip:
+            continue
+        for s, e in windows(r, a, b):
+            if s < b and a < e:
+                u2, r2 = names(r["uses"]), names(r["restarts"])
+                why = sorted((uses & u2) - SHARED)
+                why += [f"this job restarts {m}" for m in sorted(restarts & machines(u2))]
+                why += [f"that job restarts {m}" for m in sorted(r2 & machines(uses))]
+                if why:
+                    found.append((r, s, e, ", ".join(why)))
+                break
+    return found
+
+
+def show(r, s=None, e=None):
+    s, e = s or t(r["start"]), e or t(r["end"])
+    extra = (f" {rep_of(r).upper()}" if rep_of(r) else "") + (f" restarts {r['restarts']}" if r["restarts"] else "")
+    extra += f" (repeats #{r['retry_of']})" if r["retry_of"] else ""
+    res = f" {r['outcome']}" if r["outcome"] and r["outcome"] != "ok" else ""
+    st = "" if r["status"] == "planned" else f" [{r['status']}{res}{': ' + r['note'] if r['note'] else ''}]"
+    return (f"#{r['id']} {s.strftime('%a %d %b %H:%M')}-{e.strftime('%H:%M')}{extra} | {r['session']} | {r['what']} | "
+            f"uses {r['uses']}{' | ' + r['place'] if r['place'] else ''}{st}")
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+    for name in ("check", "add"):
+        q = sub.add_parser(name)
+        q.add_argument("--start", required=True); q.add_argument("--end", required=True)
+        q.add_argument("--uses", required=True); q.add_argument("--restarts", default="")
+        q.add_argument("--repeat", default="", choices=("",) + REPEATS); q.add_argument("--daily", action="store_true")
+        if name == "add":
+            q.add_argument("--session", required=True); q.add_argument("--what", required=True)
+            q.add_argument("--where", default=""); q.add_argument("--force", action="store_true")
+            q.add_argument("--retry-of", type=int, default=None)
+            q.add_argument("--session-id", default=os.environ.get("CLAUDE_CODE_HOST_SESSION_ID", ""))
+            q.add_argument("--cwd", default=os.getcwd())
+    q = sub.add_parser("update"); q.add_argument("id", type=int)
+    for opt in ("--start", "--end", "--what", "--uses", "--restarts", "--where", "--session"):
+        q.add_argument(opt, default=None)
+    q.add_argument("--repeat", default=None, choices=("none",) + REPEATS); q.add_argument("--force", action="store_true")
+    sub.add_parser("list").add_argument("--all", action="store_true")
+    sub.add_parser("show").add_argument("id", type=int)
+    q = sub.add_parser("done"); q.add_argument("id", type=int); q.add_argument("--note", default="")
+    q.add_argument("--outcome", default="ok", choices=("ok", "partial", "failed"))
+    q = sub.add_parser("remove"); q.add_argument("id", type=int); q.add_argument("--note", default="")
+    q.add_argument("--moved", action="store_true")
+    a = p.parse_args()
+    c = db()
+    now = dt.datetime.now()
+    if a.cmd in ("check", "add"):
+        s, e = t(a.start), t(a.end)
+        if e <= s:
+            sys.exit("--end must be after --start")
+        uses, restarts = names(a.uses), names(a.restarts)
+        rep = a.repeat or ("daily" if a.daily else "")
+        bad = all_conflicts(c, s, e, uses | restarts, restarts, rep)
+        for r, s2, e2, why in bad:
+            print(f"CONFLICT ({why}): {show(r, s2, e2)}")
+        if a.cmd == "check":
+            print("free: nothing else is planned on these machines in that time" if not bad else
+                  f"{len(bad)} conflict(s). Pick another time or talk to the user; do not arm the job on top.")
+            sys.exit(1 if bad else 0)
+        if bad and not a.force:
+            sys.exit("NOT added. Pick another time, or tell the user about the conflict (--force only with their OK).")
+        if a.retry_of is not None and not c.execute("select 1 from jobs where id = ?", (a.retry_of,)).fetchone():
+            sys.exit(f"--retry-of: no job #{a.retry_of}")
+        cur = c.execute("insert into jobs (session, what, start, end, uses, restarts, daily, place, added, repeat, session_id, cwd,"
+                        " retry_of) values (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (a.session, a.what, a.start, a.end, ",".join(sorted(uses)), ",".join(sorted(restarts)),
+                         int(rep == "daily"), a.where, now.strftime(FMT), rep, a.session_id, a.cwd, a.retry_of))
+        c.commit()
+        print(f"added #{cur.lastrowid}: " + show(c.execute("select * from jobs where id = ?", (cur.lastrowid,)).fetchone()))
+    elif a.cmd == "list":
+        rows = []
+        for r in c.execute("select * from jobs order by start"):
+            if r["status"] != "planned":
+                if a.all:
+                    rows.append((t(r["start"]), show(r)))
+                continue
+            if rep_of(r):
+                w = [x for x in windows(r, now, now + dt.timedelta(days=32)) if x[1] > now]
+                s, e = w[0] if w else (t(r["start"]), t(r["end"]))
+                rows.append((s, show(r, s, e)))
+            elif t(r["end"]) > now or a.all:
+                rows.append((t(r["start"]), show(r) + ("" if t(r["end"]) > now else " [over, not closed]")))
+            else:
+                rows.append((t(r["start"]), show(r) + " [over, not closed: run `done` or `remove`]"))
+        print(f"night schedule, {now.strftime('%a %d %b %H:%M')} ({DB}):")
+        print("\n".join(x for _, x in sorted(rows)) or "nothing planned")
+    else:
+        r = c.execute("select * from jobs where id = ?", (a.id,)).fetchone()
+        if not r:
+            sys.exit(f"no job #{a.id}")
+        if a.cmd == "show":
+            for k in r.keys():
+                print(f"{k:11} {r[k]}")
+        elif a.cmd == "update":
+            if r["status"] != "planned":
+                sys.exit(f"#{a.id} is {r['status']}; add a new job instead (with --retry-of {a.id} if it repeats this one)")
+            new = {k: r[k] for k in r.keys()}
+            for col, val in (("start", a.start), ("end", a.end), ("what", a.what), ("place", a.where), ("session", a.session)):
+                if val is not None:
+                    new[col] = val
+            if a.uses is not None:
+                new["uses"] = ",".join(sorted(names(a.uses)))
+            if a.restarts is not None:
+                new["restarts"] = ",".join(sorted(names(a.restarts)))
+            if a.repeat is not None:
+                new["repeat"] = "" if a.repeat == "none" else a.repeat
+            else:
+                new["repeat"] = rep_of(r)
+            new["daily"] = int(new["repeat"] == "daily")
+            s, e = t(new["start"]), t(new["end"])
+            if e <= s:
+                sys.exit("the end must be after the start")
+            uses, restarts = names(new["uses"]), names(new["restarts"])
+            bad = all_conflicts(c, s, e, uses | restarts, restarts, new["repeat"], skip=a.id)
+            for r2, s2, e2, why in bad:
+                print(f"CONFLICT ({why}): {show(r2, s2, e2)}")
+            if bad and not a.force:
+                sys.exit("NOT changed. Pick another time, or tell the user about the conflict (--force only with their OK).")
+            c.execute("update jobs set start=?, end=?, what=?, place=?, session=?, uses=?, restarts=?, repeat=?, daily=? where id=?",
+                      (new["start"], new["end"], new["what"], new["place"], new["session"], new["uses"], new["restarts"],
+                       new["repeat"], new["daily"], a.id))
+            c.commit()
+            print(f"changed #{a.id}: " + show(c.execute("select * from jobs where id = ?", (a.id,)).fetchone()))
+        else:
+            outcome = a.outcome if a.cmd == "done" else ("moved" if a.moved else "cancelled")
+            c.execute("update jobs set status = ?, note = ?, closed = ?, outcome = ? where id = ?",
+                      ("done" if a.cmd == "done" else "removed", a.note, now.strftime(FMT), outcome, a.id))
+            c.commit()
+            print(f"#{a.id} is now {'done (' + outcome + ')' if a.cmd == 'done' else outcome}")
+
+
+if __name__ == "__main__":
+    main()

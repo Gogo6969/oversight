@@ -1,0 +1,9 @@
+#!/bin/bash
+# API of Oversight on the command line: every schedule Claude set up on this Mac and the results of the runs, as JSON.
+#   oversight summary | tasks | task ID | overlaps | day [DATE] | results | result ID | help
+#   oversight result add --task ID --outcome ok|partial|failed --summary "one line" [...]    saves the result of a run
+# It never changes a schedule; the only thing it writes is a result, into ~/.claude/oversight/results.db.
+# Works with the Oversight window open or closed. Installed to ~/.claude/bin/oversight by scripts/build-app.sh --install.
+BIN="${OVERSIGHT_BIN:-/Applications/Oversight.app/Contents/MacOS/Oversight}"
+[ -x "$BIN" ] || { echo "Oversight is not installed: $BIN is missing" >&2; exit 2; }
+exec "$BIN" --api "$@"

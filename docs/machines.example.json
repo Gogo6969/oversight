@@ -1,0 +1,18 @@
+{
+  "this_mac": "mini",
+  "machines": [
+    {"id": "studio", "title": "Mac Studio", "hint": "local LLM server"},
+    {"id": "gpu-box", "title": "GPU box", "hint": "engine trials"},
+    {"id": "nas", "title": "NAS"},
+    {"id": "mini", "title": "Mac mini", "hint": "cron, launchd, Claude tasks"}
+  ],
+  "runs_on": {
+    "llm": ["studio"],
+    "studio-models": ["studio"],
+    "chat-app": ["mini", "studio"]
+  },
+  "shared": ["llm"],
+  "model_resources": ["studio-models"],
+  "engine_words": [],
+  "not_a_test": []
+}
